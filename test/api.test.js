@@ -240,6 +240,43 @@ test("item reviews include item and restaurant averages", async () => {
   }
 });
 
+test("review submissions reject non-text and oversized comments", async () => {
+  const customer = { id: "customer-1", name: "Customer", email: "customer@test.com", role: "customer", status: "active" };
+  const item = { id: "pizza-a", vendorId: "vendor-1", status: "approved" };
+  const store = {
+    data: {
+      users: [customer],
+      menuItems: [item],
+      orders: [{ customerId: customer.id, itemId: item.id, status: "accepted" }],
+      transactions: [],
+      reviews: []
+    },
+    async persist() {},
+    nextId(prefix) { return `${prefix}-1`; }
+  };
+  const app = await createApp({ store, tokenSecret: "test-secret" });
+  const { server, base } = await listen(app);
+  const token = createToken(customer, "test-secret");
+  const submitReview = (comment) => fetch(`${base}/api/reviews/${item.id}`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json", Authorization: `Bearer ${token}` },
+    body: JSON.stringify({ rating: 5, comment })
+  });
+  try {
+    const nonTextComment = await submitReview({ unexpected: "object" });
+    assert.equal(nonTextComment.status, 400);
+
+    const oversizedComment = await submitReview("x".repeat(1001));
+    assert.equal(oversizedComment.status, 400);
+
+    const validComment = await submitReview("  Delicious!  ");
+    assert.equal(validComment.status, 201);
+    assert.equal((await validComment.json()).review.comment, "Delicious!");
+  } finally {
+    server.close();
+  }
+});
+
 test("direct unpaid order submissions are rejected and vendor status updates remain available", async () => {
   const customer = { id: "customer-1", name: "Customer", email: "customer@test.com", role: "customer", status: "active" };
   const vendor = { id: "vendor-1", name: "Oven", email: "vendor@test.com", role: "vendor", status: "active" };

@@ -775,10 +775,14 @@ export async function createApp(options = {}) {
       if (!item) return res.status(404).json({ message: "Menu item not found" });
       const rating = Number(req.body.rating);
       if (!Number.isInteger(rating) || rating < 1 || rating > 5) return res.status(400).json({ message: "Rating must be from 1 to 5" });
+      const comment = req.body.comment ?? "";
+      if (typeof comment !== "string") return res.status(400).json({ message: "Review comment must be text" });
+      const trimmedComment = comment.trim();
+      if (trimmedComment.length > 1000) return res.status(400).json({ message: "Review comment must be 1000 characters or fewer" });
       const delivered = store.data.orders.some((entry) => entry.customerId === req.user.id && entry.itemId === item.id && ["accepted", "delivered"].includes(entry.status));
       if (!delivered) return res.status(403).json({ message: "Only customers with an active or completed order can review this item" });
       const existingIndex = store.data.reviews.findIndex((entry) => entry.customerId === req.user.id && entry.itemId === item.id);
-      const review = { id: existingIndex >= 0 ? store.data.reviews[existingIndex].id : store.nextId("review"), itemId: item.id, vendorId: item.vendorId, customerId: req.user.id, customerName: req.user.name, rating, comment: String(req.body.comment || "").trim(), createdAt: new Date().toISOString() };
+      const review = { id: existingIndex >= 0 ? store.data.reviews[existingIndex].id : store.nextId("review"), itemId: item.id, vendorId: item.vendorId, customerId: req.user.id, customerName: req.user.name, rating, comment: trimmedComment, createdAt: new Date().toISOString() };
       if (existingIndex >= 0) store.data.reviews[existingIndex] = review;
       else store.data.reviews.push(review);
       await store.persist();
