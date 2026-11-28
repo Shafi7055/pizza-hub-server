@@ -326,14 +326,26 @@ export async function createApp(options = {}) {
 
   app.post("/api/auth/register", async (req, res, next) => {
     try {
-      const { name, email, password, role = "customer" } = req.body;
+      const { role = "customer" } = req.body;
+      const { name: rawName, email: rawEmail, password } = req.body;
+      if (typeof rawName !== "string" || typeof rawEmail !== "string" || typeof password !== "string") {
+        return res.status(400).json({ message: "Name, email, and password must be text" });
+      }
+      const name = rawName.trim();
+      const email = rawEmail.trim().toLowerCase();
       if (!name || !email || !password) return res.status(400).json({ message: "Name, email, and password are required" });
-      if (password.length < 6) return res.status(400).json({ message: "Password must be at least 6 characters" });
+      if (name.length > 100) return res.status(400).json({ message: "Name must be 100 characters or fewer" });
+      if (email.length > 254 || !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email)) {
+        return res.status(400).json({ message: "Enter a valid email address" });
+      }
       if (!["customer", "vendor"].includes(role)) return res.status(400).json({ message: "Invalid account role" });
-      if (store.data.users.some((user) => user.email.toLowerCase() === email.toLowerCase())) {
+      if (password.length < 6 || password.length > 128) {
+        return res.status(400).json({ message: "Password must be between 6 and 128 characters" });
+      }
+      if (store.data.users.some((user) => user.email.toLowerCase() === email)) {
         return res.status(409).json({ message: "An account already exists with this email" });
       }
-      const user = { id: store.nextId("usr"), name: name.trim(), email: email.trim().toLowerCase(), passwordHash: hashPassword(password), role, status: "active", createdAt: new Date().toISOString() };
+      const user = { id: store.nextId("usr"), name, email, passwordHash: hashPassword(password), role, status: "active", createdAt: new Date().toISOString() };
       store.data.users.push(user);
       await store.persist();
       res.status(201).json({ token: createToken(user, secret), user: publicUser(user) });

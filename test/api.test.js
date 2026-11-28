@@ -729,6 +729,39 @@ test("configured JWT lifetime is applied to demo tokens", () => {
   assert.throws(() => parseTokenLifetime("zero"), /JWT_EXPIRES_IN/);
 });
 
+test("registration rejects malformed or whitespace-only identity fields", async () => {
+  const store = {
+    data: { users: [], menuItems: [], orders: [], transactions: [] },
+    persistCount: 0,
+    async persist() { this.persistCount += 1; },
+    nextId(prefix) { return `${prefix}-1`; }
+  };
+  const app = await createApp({ store, tokenSecret: "test-secret" });
+  const { server, base } = await listen(app);
+  const register = (payload) => fetch(`${base}/api/auth/register`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(payload)
+  });
+  try {
+    const blankName = await register({ name: "   ", email: "customer@test.com", password: "secret123" });
+    assert.equal(blankName.status, 400);
+
+    const invalidEmail = await register({ name: "Customer", email: "not-an-email", password: "secret123" });
+    assert.equal(invalidEmail.status, 400);
+
+    const nonTextName = await register({ name: { value: "Customer" }, email: "customer@test.com", password: "secret123" });
+    assert.equal(nonTextName.status, 400);
+
+    const oversizedPassword = await register({ name: "Customer", email: "customer@test.com", password: "x".repeat(129) });
+    assert.equal(oversizedPassword.status, 400);
+    assert.equal(store.data.users.length, 0);
+    assert.equal(store.persistCount, 0);
+  } finally {
+    server.close();
+  }
+});
+
 test("Mongo-backed store persists its state document", async () => {
   let document = null;
   const database = {
