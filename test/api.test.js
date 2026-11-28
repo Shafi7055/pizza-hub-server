@@ -569,6 +569,54 @@ test("vendor menu submissions are validated and remain hidden until approval", a
   }
 });
 
+test("vendor menu updates reject invalid fields without mutating the item", async () => {
+  const vendor = { id: "vendor-1", name: "Little Oven", email: "vendor@test.com", role: "vendor", status: "active", subscriptionPlan: "premium" };
+  const item = {
+    id: "pizza-1",
+    vendorId: vendor.id,
+    name: "Garden Slice",
+    category: "Veggie",
+    description: "Fresh basil",
+    price: 14.5,
+    location: "Downtown",
+    image: "",
+    status: "approved",
+    availability: "available"
+  };
+  const store = {
+    data: { users: [vendor], menuItems: [item], orders: [], transactions: [] },
+    persistCount: 0,
+    async persist() { this.persistCount += 1; },
+    nextId(prefix) { return `${prefix}-1`; }
+  };
+  const app = await createApp({ store, tokenSecret: "test-secret" });
+  const { server, base } = await listen(app);
+  const token = createToken(vendor, "test-secret");
+  const updateItem = (payload) => fetch(`${base}/api/vendor/menu/${item.id}`, {
+    method: "PATCH",
+    headers: { "Content-Type": "application/json", Authorization: `Bearer ${token}` },
+    body: JSON.stringify(payload)
+  });
+  try {
+    const invalidPrice = await updateItem({ name: "Changed", price: "not-money" });
+    assert.equal(invalidPrice.status, 400);
+    assert.equal(item.name, "Garden Slice");
+    assert.equal(item.price, 14.5);
+
+    const invalidDescription = await updateItem({ description: { text: "Fresh" } });
+    assert.equal(invalidDescription.status, 400);
+    assert.equal(item.description, "Fresh basil");
+
+    const validUpdate = await updateItem({ name: "  New Garden Slice  ", price: "12.50" });
+    assert.equal(validUpdate.status, 200);
+    assert.equal(item.name, "New Garden Slice");
+    assert.equal(item.price, 12.5);
+    assert.equal(store.persistCount, 1);
+  } finally {
+    server.close();
+  }
+});
+
 test("free-plan menu limits are enforced when items become available", async () => {
   const vendor = { id: "vendor-1", name: "Little Oven", email: "vendor@test.com", role: "vendor", status: "active", subscriptionPlan: "free" };
   const admin = { id: "admin-1", name: "Admin", email: "admin@test.com", role: "admin", status: "active" };

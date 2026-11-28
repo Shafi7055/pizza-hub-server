@@ -437,7 +437,17 @@ export async function createApp(options = {}) {
       const item = store.data.menuItems.find((entry) => entry.id === req.params.id);
       if (!item) return res.status(404).json({ message: "Menu item not found" });
       if (req.user.role === "vendor" && item.vendorId !== req.user.id) return res.status(403).json({ message: "This item belongs to another vendor" });
-      const allowed = ["name", "category", "description", "price", "location", "image", "availability"];
+      const limits = { name: 100, category: 50, description: 1000, location: 100, image: 2048 };
+      const allowed = new Set([...Object.keys(limits), "price", "availability"]);
+      if (!req.body || typeof req.body !== "object" || Array.isArray(req.body)) {
+        return res.status(400).json({ message: "Menu updates must be an object" });
+      }
+      const keys = Object.keys(req.body);
+      if (!keys.length) return res.status(400).json({ message: "Provide at least one menu field to update" });
+      if (keys.some((key) => !allowed.has(key))) {
+        return res.status(400).json({ message: "Menu update contains an unsupported field" });
+      }
+      const updates = {};
       if (Object.hasOwn(req.body, "availability")) {
         if (!["available", "unavailable"].includes(req.body.availability)) {
           return res.status(400).json({ message: "Invalid availability status" });
@@ -456,8 +466,24 @@ export async function createApp(options = {}) {
             return res.status(402).json({ message: "The Free plan allows at most 3 active menu items. Upgrade to Premium or make another item unavailable." });
           }
         }
+        updates.availability = req.body.availability;
       }
-      for (const key of allowed) if (Object.hasOwn(req.body, key)) item[key] = key === "price" ? Number(req.body[key]) : req.body[key];
+      for (const [key, limit] of Object.entries(limits)) {
+        if (!Object.hasOwn(req.body, key)) continue;
+        if (typeof req.body[key] !== "string") return res.status(400).json({ message: `${key} must be text` });
+        const value = req.body[key].trim();
+        if (key !== "image" && !value) return res.status(400).json({ message: `${key} cannot be empty` });
+        if (value.length > limit) return res.status(400).json({ message: `${key} must be ${limit} characters or fewer` });
+        updates[key] = value;
+      }
+      if (Object.hasOwn(req.body, "price")) {
+        const price = Number(req.body.price);
+        if (!Number.isFinite(price) || price < 0 || price > 999999.99) {
+          return res.status(400).json({ message: "Price must be a valid amount between 0 and 999999.99" });
+        }
+        updates.price = price;
+      }
+      Object.assign(item, updates);
       await store.persist();
       res.json({ item });
     } catch (error) { next(error); }
