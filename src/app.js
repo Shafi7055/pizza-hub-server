@@ -104,6 +104,7 @@ export async function createApp(options = {}) {
   async function processOrderPaymentEvent(event, session) {
     const checkoutId = session.metadata?.checkoutId || session.client_reference_id;
     const checkout = store.data.pendingOrderCheckouts.find((entry) => entry.id === checkoutId);
+    if (!checkout && event.type === "checkout.session.expired") return;
     if (!checkout) throw new Error(`Stripe Checkout session ${session.id} does not match an order checkout`);
     if (session.client_reference_id && session.client_reference_id !== checkout.id) {
       throw new Error(`Stripe Checkout session ${session.id} has an unexpected reference`);

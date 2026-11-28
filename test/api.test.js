@@ -531,6 +531,58 @@ test("verified Stripe order payments create orders once and expose customer paym
   }
 });
 
+test("unknown expired payment sessions are acknowledged without creating orders", async () => {
+  const stripe = new Stripe("sk_test_expired_checkout");
+  const store = {
+    data: { users: [], menuItems: [], orders: [], transactions: [], pendingOrderCheckouts: [] },
+    persistCount: 0,
+    async persist() { this.persistCount += 1; },
+    nextId(prefix) { return `${prefix}-1`; }
+  };
+  const app = await createApp({
+    store,
+    tokenSecret: "test-secret",
+    stripeClient: stripe,
+    stripeWebhookSecret: "whsec_expired_test"
+  });
+  const { server, base } = await listen(app);
+  const event = {
+    id: "evt_untracked_expired_checkout",
+    object: "event",
+    created: Math.floor(Date.now() / 1000),
+    data: {
+      object: {
+        id: "cs_untracked_expired",
+        object: "checkout.session",
+        mode: "payment",
+        status: "expired",
+        client_reference_id: "missing-checkout",
+        metadata: {}
+      }
+    },
+    livemode: false,
+    pending_webhooks: 1,
+    type: "checkout.session.expired"
+  };
+  const payload = JSON.stringify(event);
+  try {
+    const response = await fetch(`${base}/api/stripe/webhook`, {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        "Stripe-Signature": stripeSignature(payload, "whsec_expired_test")
+      },
+      body: payload
+    });
+    assert.equal(response.status, 200);
+    assert.deepEqual(await response.json(), { received: true });
+    assert.equal(store.data.orders.length, 0);
+    assert.deepEqual(store.data.processedStripeEvents, [event.id]);
+  } finally {
+    server.close();
+  }
+});
+
 test("vendor menu submissions are validated and remain hidden until approval", async () => {
   const vendor = { id: "vendor-1", name: "Little Oven", email: "vendor@test.com", role: "vendor", status: "active", subscriptionPlan: "free" };
   const store = {
