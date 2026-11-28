@@ -365,10 +365,22 @@ export async function createApp(options = {}) {
 
   app.patch("/api/auth/profile", authenticate, async (req, res, next) => {
     try {
-      const allowed = ["name", "image", "businessName"];
-      for (const key of allowed) {
-        if (Object.hasOwn(req.body, key)) req.user[key] = String(req.body[key]).trim();
+      const limits = { name: 100, image: 2048, businessName: 100 };
+      const updates = {};
+      let foundField = false;
+      for (const [key, limit] of Object.entries(limits)) {
+        if (!Object.hasOwn(req.body, key)) continue;
+        foundField = true;
+        if (typeof req.body[key] !== "string") {
+          return res.status(400).json({ message: `${key} must be text` });
+        }
+        const value = req.body[key].trim();
+        if (key === "name" && !value) return res.status(400).json({ message: "Name cannot be empty" });
+        if (value.length > limit) return res.status(400).json({ message: `${key} must be ${limit} characters or fewer` });
+        updates[key] = value;
       }
+      if (!foundField) return res.status(400).json({ message: "Provide at least one profile field to update" });
+      Object.assign(req.user, updates);
       await store.persist();
       res.json({ user: publicUser(req.user) });
     } catch (error) { next(error); }

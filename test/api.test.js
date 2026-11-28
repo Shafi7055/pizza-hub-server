@@ -719,6 +719,43 @@ test("Better Auth sessions authenticate API requests and are mirrored into app s
   }
 });
 
+test("profile updates reject invalid fields without partially changing the user", async () => {
+  const customer = { id: "customer-1", name: "Customer", email: "customer@test.com", role: "customer", status: "active", businessName: "Original" };
+  const store = {
+    data: { users: [customer], menuItems: [], orders: [], transactions: [] },
+    persistCount: 0,
+    async persist() { this.persistCount += 1; },
+    nextId(prefix) { return `${prefix}-1`; }
+  };
+  const app = await createApp({ store, tokenSecret: "test-secret" });
+  const { server, base } = await listen(app);
+  const token = createToken(customer, "test-secret");
+  const updateProfile = (payload) => fetch(`${base}/api/auth/profile`, {
+    method: "PATCH",
+    headers: { "Content-Type": "application/json", Authorization: `Bearer ${token}` },
+    body: JSON.stringify(payload)
+  });
+  try {
+    const invalidName = await updateProfile({ name: { value: "Changed" }, businessName: "Changed" });
+    assert.equal(invalidName.status, 400);
+    assert.equal(customer.businessName, "Original");
+
+    const blankName = await updateProfile({ name: "   " });
+    assert.equal(blankName.status, 400);
+
+    const longImage = await updateProfile({ image: `https://example.com/${"x".repeat(2048)}` });
+    assert.equal(longImage.status, 400);
+    assert.equal(store.persistCount, 0);
+
+    const validName = await updateProfile({ name: "  Jamie  " });
+    assert.equal(validName.status, 200);
+    assert.equal(customer.name, "Jamie");
+    assert.equal(store.persistCount, 1);
+  } finally {
+    server.close();
+  }
+});
+
 test("configured JWT lifetime is applied to demo tokens", () => {
   const before = Date.now();
   const token = createToken({ id: "user-1", role: "customer" }, "test-secret", "30m");
