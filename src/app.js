@@ -33,6 +33,7 @@ export async function createApp(options = {}) {
   store.data.reviews ||= [];
   store.data.emailNotifications ||= [];
   store.data.processedStripeEvents ||= [];
+  store.data.pendingOrderCheckouts ||= [];
 
   app.use(cors({
     origin: allowedOrigin === "*" ? "*" : allowedOrigin.split(",").map((value) => value.trim()),
@@ -100,10 +101,78 @@ export async function createApp(options = {}) {
     return vendor;
   }
 
+  async function processOrderPaymentEvent(event, session) {
+    const checkoutId = session.metadata?.checkoutId || session.client_reference_id;
+    const checkout = store.data.pendingOrderCheckouts.find((entry) => entry.id === checkoutId);
+    if (!checkout) throw new Error(`Stripe Checkout session ${session.id} does not match an order checkout`);
+    if (session.client_reference_id && session.client_reference_id !== checkout.id) {
+      throw new Error(`Stripe Checkout session ${session.id} has an unexpected reference`);
+    }
+    if (session.metadata?.customerId && session.metadata.customerId !== checkout.customerId) {
+      throw new Error(`Stripe Checkout session ${session.id} has an unexpected customer`);
+    }
+    if (checkout.stripeSessionId && checkout.stripeSessionId !== session.id) {
+      throw new Error(`Stripe Checkout session ${session.id} does not match its saved session`);
+    }
+
+    if (checkout.status === "paid") return;
+
+    const succeeded = event.type === "checkout.session.async_payment_succeeded" ||
+      (event.type === "checkout.session.completed" && session.payment_status === "paid");
+    if (succeeded) {
+      if (session.currency !== checkout.currency || session.amount_total !== checkout.amountTotalCents) {
+        throw new Error(`Stripe Checkout session ${session.id} amount does not match its order`);
+      }
+      const paidAt = Number.isFinite(event.created) ? new Date(event.created * 1000).toISOString() : new Date().toISOString();
+      const orders = checkout.items.map((item) => ({
+        id: store.nextId("ord"),
+        customerId: checkout.customerId,
+        customerName: checkout.customerName,
+        vendorId: item.vendorId,
+        itemId: item.itemId,
+        itemName: item.itemName,
+        restaurant: item.restaurant,
+        quantity: item.quantity,
+        unitPrice: item.unitAmount / 100,
+        totalAmount: Number((item.unitAmount * item.quantity / 100).toFixed(2)),
+        deliveryDate: checkout.deliveryDate,
+        address: checkout.address,
+        message: checkout.message,
+        status: "pending",
+        paymentStatus: "paid",
+        paymentProvider: "stripe",
+        stripeCheckoutSessionId: session.id,
+        paidAt,
+        createdAt: paidAt,
+        timeline: [{ status: "pending", at: paidAt }],
+      }));
+      store.data.orders.push(...orders);
+      checkout.orderIds = orders.map((order) => order.id);
+      checkout.status = "paid";
+      checkout.paidAt = paidAt;
+    } else if (event.type === "checkout.session.async_payment_failed") {
+      checkout.status = "failed";
+    } else if (event.type === "checkout.session.expired") {
+      checkout.status = "expired";
+    } else {
+      checkout.status = "pending";
+    }
+    checkout.updatedAt = new Date().toISOString();
+  }
+
   async function processStripeEvent(event) {
     const data = event.data.object;
-    if (event.type === "checkout.session.completed" || event.type === "checkout.session.async_payment_succeeded" || event.type === "checkout.session.async_payment_failed") {
-      if (data.mode !== "subscription") return;
+    if (
+      event.type === "checkout.session.completed" ||
+      event.type === "checkout.session.async_payment_succeeded" ||
+      event.type === "checkout.session.async_payment_failed" ||
+      event.type === "checkout.session.expired"
+    ) {
+      if (data.mode === "payment") {
+        await processOrderPaymentEvent(event, data);
+        return;
+      }
+      if (data.mode !== "subscription" || event.type === "checkout.session.expired") return;
       const vendor = await findStripeVendor({
         vendorId: data.metadata?.vendorId || data.client_reference_id,
         subscriptionId: stripeObjectId(data.subscription),
@@ -407,6 +476,11 @@ export async function createApp(options = {}) {
   });
 
   app.post("/api/orders/checkout", authenticate, authorize("customer"), async (req, res, next) => {
+    if (!stripeClient || !stripeWebhookSecret) {
+      return res.status(503).json({ message: "Food payments are not configured. Set STRIPE_SECRET_KEY and STRIPE_WEBHOOK_SECRET." });
+    }
+
+    let checkout;
     try {
       const { items, deliveryDate, address, message = "" } = req.body;
       if (!Array.isArray(items) || items.length === 0 || items.length > 50) {
@@ -419,9 +493,13 @@ export async function createApp(options = {}) {
       }
       const deliveryAddress = String(address || "").trim();
       if (!deliveryAddress) return res.status(400).json({ message: "Delivery address is required" });
+      if (deliveryAddress.length > 500) return res.status(400).json({ message: "Delivery address must be 500 characters or fewer" });
+      const orderMessage = typeof message === "string" ? message.trim() : "";
+      if (orderMessage.length > 500) return res.status(400).json({ message: "Order notes must be 500 characters or fewer" });
 
       const seenItemIds = new Set();
       const orderLines = [];
+      let amountTotalCents = 0;
       for (const line of items) {
         const itemId = typeof line?.itemId === "string" ? line.itemId : "";
         const quantity = Number(line?.quantity);
@@ -435,8 +513,17 @@ export async function createApp(options = {}) {
         );
         if (!item) return res.status(404).json({ message: "A menu item in your cart is no longer available" });
         if (item.vendorId === req.user.id) return res.status(400).json({ message: "Vendors cannot order their own menu items" });
-        orderLines.push({ item, quantity });
+        const unitAmount = Math.round(Number(item.price) * 100);
+        if (!Number.isSafeInteger(unitAmount) || unitAmount < 50) {
+          return res.status(400).json({ message: "A menu item has an invalid or too-low payment amount" });
+        }
+        amountTotalCents += unitAmount * quantity;
+        if (!Number.isSafeInteger(amountTotalCents) || amountTotalCents > 99_999_999) {
+          return res.status(400).json({ message: "The cart total exceeds the supported payment limit" });
+        }
+        orderLines.push({ item, quantity, unitAmount });
       }
+      if (amountTotalCents < 50) return res.status(400).json({ message: "The cart total is below the minimum card payment" });
 
       const canonicalDeliveryDate = new Date(deliveryTimestamp).toISOString();
       const duplicate = orderLines.some(({ item }) => store.data.orders.some((entry) =>
@@ -448,55 +535,109 @@ export async function createApp(options = {}) {
       if (duplicate) return res.status(409).json({ message: "An active order already exists for a cart item and delivery date" });
 
       const now = new Date().toISOString();
-      const orders = orderLines.map(({ item, quantity }) => ({
-        id: store.nextId("ord"),
+      const requestedItems = orderLines
+        .map(({ item, quantity, unitAmount }) => ({ itemId: item.id, quantity, unitAmount }))
+        .sort((left, right) => left.itemId.localeCompare(right.itemId));
+      const expiresAt = Math.floor(Date.now() / 1000) + 30 * 60;
+      const reusableCheckout = store.data.pendingOrderCheckouts.find((entry) =>
+        entry.customerId === req.user.id &&
+        ["creating", "pending"].includes(entry.status) &&
+        Date.parse(entry.expiresAt) > Date.now() &&
+        entry.deliveryDate === canonicalDeliveryDate &&
+        entry.address === deliveryAddress &&
+        entry.message === orderMessage &&
+        entry.amountTotalCents === amountTotalCents &&
+        JSON.stringify(entry.items
+          .map(({ itemId, quantity, unitAmount }) => ({ itemId, quantity, unitAmount }))
+          .sort((left, right) => left.itemId.localeCompare(right.itemId))) === JSON.stringify(requestedItems)
+      );
+      if (reusableCheckout) {
+        if (reusableCheckout.status === "pending" && reusableCheckout.checkoutUrl) {
+          return res.json({ url: reusableCheckout.checkoutUrl });
+        }
+        return res.status(409).json({ message: "Your secure checkout is already being prepared. Please try again shortly." });
+      }
+
+      checkout = {
+        id: store.nextId("checkout"),
         customerId: req.user.id,
         customerName: req.user.name,
-        vendorId: item.vendorId,
-        itemId: item.id,
-        itemName: item.name,
-        restaurant: item.vendor,
-        quantity,
-        unitPrice: Number(item.price),
-        totalAmount: Number((Number(item.price) * quantity).toFixed(2)),
         deliveryDate: canonicalDeliveryDate,
         address: deliveryAddress,
-        message: String(message).trim(),
-        status: "pending",
+        message: orderMessage,
+        items: orderLines.map(({ item, quantity, unitAmount }) => ({
+          itemId: item.id,
+          itemName: item.name,
+          restaurant: item.vendor,
+          vendorId: item.vendorId,
+          quantity,
+          unitAmount,
+        })),
+        amountTotalCents,
+        currency: "usd",
+        status: "creating",
         createdAt: now,
-        timeline: [{ status: "pending", at: now }],
-      }));
-      store.data.orders.push(...orders);
+        updatedAt: now,
+        expiresAt: new Date(expiresAt * 1000).toISOString(),
+        orderIds: [],
+      };
+      store.data.pendingOrderCheckouts.push(checkout);
       await store.persist();
-      res.status(201).json({ orders });
-    } catch (error) { next(error); }
+
+      const session = await stripeClient.checkout.sessions.create({
+        mode: "payment",
+        allowed_payment_method_types: ["card"],
+        line_items: orderLines.map(({ item, quantity, unitAmount }) => ({
+          quantity,
+          price_data: {
+            currency: checkout.currency,
+            unit_amount: unitAmount,
+            product_data: { name: String(item.name).slice(0, 250) },
+          },
+        })),
+        success_url: `${clientOrigin}/payment/success?type=order&session_id={CHECKOUT_SESSION_ID}`,
+        cancel_url: `${clientOrigin}/payment/cancel?type=order`,
+        client_reference_id: checkout.id,
+        customer_email: req.user.email,
+        metadata: { checkoutId: checkout.id, customerId: req.user.id },
+        expires_at: expiresAt,
+      }, { idempotencyKey: checkout.id });
+      if (!session.id || !session.url) throw new Error("Stripe did not return a valid Checkout session");
+
+      checkout.stripeSessionId = session.id;
+      checkout.checkoutUrl = session.url;
+      if (checkout.status === "creating") checkout.status = "pending";
+      checkout.updatedAt = new Date().toISOString();
+      await store.persist();
+      res.status(201).json({ url: session.url });
+    } catch (error) {
+      if (checkout?.status === "creating") {
+        checkout.status = "failed";
+        checkout.updatedAt = new Date().toISOString();
+        try {
+          await store.persist();
+        } catch (persistError) {
+          return next(persistError);
+        }
+      }
+      next(error);
+    }
   });
 
-  app.post("/api/orders", authenticate, authorize("customer"), async (req, res, next) => {
-    try {
-      const { itemId, deliveryDate, address, message = "" } = req.body;
-      const item = store.data.menuItems.find((entry) => entry.id === itemId && entry.status === "approved" && entry.availability === "available");
-      if (!item) return res.status(404).json({ message: "Menu item not found or not available" });
-      const deliveryTimestamp = typeof deliveryDate === "string" ? Date.parse(deliveryDate) : NaN;
-      if (!Number.isFinite(deliveryTimestamp) || deliveryTimestamp <= Date.now()) {
-        return res.status(400).json({ message: "Choose a valid future delivery date and time" });
-      }
-      const deliveryAddress = String(address || "").trim();
-      if (!deliveryAddress) return res.status(400).json({ message: "Delivery address is required" });
-      if (item.vendorId === req.user.id) return res.status(400).json({ message: "Vendors cannot order their own menu items" });
-      const duplicate = store.data.orders.find((entry) =>
-        entry.customerId === req.user.id &&
-        entry.itemId === itemId &&
-        entry.deliveryDate === deliveryDate &&
-        ["pending", "accepted"].includes(entry.status)
-      );
-      if (duplicate) return res.status(409).json({ message: "An active order already exists for this item and delivery date" });
-      const now = new Date().toISOString();
-      const order = { id: store.nextId("ord"), customerId: req.user.id, customerName: req.user.name, vendorId: item.vendorId, itemId: item.id, itemName: item.name, restaurant: item.vendor, deliveryDate: new Date(deliveryTimestamp).toISOString(), address: deliveryAddress, message: String(message).trim(), status: "pending", createdAt: now, timeline: [{ status: "pending", at: now }] };
-      store.data.orders.push(order);
-      await store.persist();
-      res.status(201).json({ order });
-    } catch (error) { next(error); }
+  app.post("/api/orders", authenticate, authorize("customer"), (req, res) => {
+    res.status(409).json({ message: "Orders must be placed through Stripe checkout from your bag." });
+  });
+
+  app.get("/api/orders/checkout/:sessionId/status", authenticate, authorize("customer"), (req, res) => {
+    const checkout = store.data.pendingOrderCheckouts.find((entry) =>
+      entry.stripeSessionId === req.params.sessionId && entry.customerId === req.user.id
+    );
+    if (!checkout) return res.status(404).json({ message: "Payment checkout not found" });
+    res.json({
+      status: checkout.status,
+      orderIds: checkout.orderIds,
+      items: checkout.items.map(({ itemId, quantity }) => ({ itemId, quantity })),
+    });
   });
 
   app.get("/api/orders", authenticate, (req, res) => {

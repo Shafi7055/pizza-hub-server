@@ -16,21 +16,22 @@ Copy `.env.example` to `.env` and replace the example secrets with unique values
 
 Set `NEXT_PUBLIC_API_URL=http://localhost:3002` in the client environment (see the client `.env.example`). ImgBB and SMTP settings are optional integrations.
 
-## Stripe subscriptions
+## Stripe payments
 
-Create a Stripe product with a recurring USD price of `$19/month`, then set these values in the server `.env`:
+Set these values in the server `.env`:
 
 - `STRIPE_SECRET_KEY` — use an `sk_test_...` key while developing.
-- `STRIPE_PRICE_ID` — the recurring Price ID for the Premium product.
 - `STRIPE_WEBHOOK_SECRET` — the signing secret for the webhook endpoint.
+
+Food orders use Stripe Checkout for one-time USD card payments; item names, quantities, and prices are validated and calculated by the API. Orders are created only after the signed webhook confirms payment. `STRIPE_PRICE_ID` is only needed for the vendor Premium subscription; create a recurring USD `$19/month` price and set its Price ID to enable that feature.
 
 For local development, forward Stripe events to the API with the Stripe CLI:
 
 ```bash
-stripe listen --forward-to localhost:3002/api/stripe/webhook --events checkout.session.completed,checkout.session.async_payment_succeeded,checkout.session.async_payment_failed,customer.subscription.created,customer.subscription.updated,customer.subscription.deleted,invoice.paid,invoice.payment_failed
+stripe listen --forward-to localhost:3002/api/stripe/webhook --events checkout.session.completed,checkout.session.async_payment_succeeded,checkout.session.async_payment_failed,checkout.session.expired,customer.subscription.created,customer.subscription.updated,customer.subscription.deleted,invoice.paid,invoice.payment_failed
 ```
 
-Copy the `whsec_...` value printed by the CLI into `STRIPE_WEBHOOK_SECRET`, then restart the API. In production, register `https://<your-api-domain>/api/stripe/webhook` in Stripe and subscribe it to the same events. Premium access and transaction records are updated only by verified Stripe webhooks; the success page alone never activates a plan.
+Copy the `whsec_...` value printed by the CLI into `STRIPE_WEBHOOK_SECRET`, then restart the API. In production, register `https://<your-api-domain>/api/stripe/webhook` in Stripe and subscribe it to the same events. Food orders and Premium access are updated only by verified Stripe webhooks; the success page alone never records a paid order or activates a plan.
 
 For profile image uploads, set a valid `IMGBB_API_KEY` in the server `.env` (never in a `NEXT_PUBLIC_` client variable) and restart the API after changing it. The API reports ImgBB's rejection reason when an upload fails.
 

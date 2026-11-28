@@ -240,7 +240,7 @@ test("item reviews include item and restaurant averages", async () => {
   }
 });
 
-test("customer orders require an available item, valid future delivery, and address", async () => {
+test("direct unpaid order submissions are rejected and vendor status updates remain available", async () => {
   const customer = { id: "customer-1", name: "Customer", email: "customer@test.com", role: "customer", status: "active" };
   const vendor = { id: "vendor-1", name: "Oven", email: "vendor@test.com", role: "vendor", status: "active" };
   const store = {
@@ -260,10 +260,10 @@ test("customer orders require an available item, valid future delivery, and addr
   const { server, base } = await listen(app);
   const token = createToken(customer, "test-secret");
   const vendorToken = createToken(vendor, "test-secret");
-  const postOrder = (body) => fetch(`${base}/api/orders`, {
+  const postOrder = () => fetch(`${base}/api/orders`, {
     method: "POST",
     headers: { "Content-Type": "application/json", Authorization: `Bearer ${token}` },
-    body: JSON.stringify(body)
+    body: JSON.stringify({})
   });
   const updateOrder = (status) => fetch(`${base}/api/orders/ord-1/status`, {
     method: "PATCH",
@@ -271,40 +271,18 @@ test("customer orders require an available item, valid future delivery, and addr
     body: JSON.stringify({ status })
   });
   try {
-    const menu = await fetch(`${base}/api/menu`);
-    assert.deepEqual((await menu.json()).items.map((item) => item.id), ["available-pizza"]);
+    const response = await postOrder();
+    assert.equal(response.status, 409);
+    assert.match((await response.json()).message, /Stripe checkout/);
+    assert.equal(store.data.orders.length, 0);
 
-    const unavailable = await postOrder({
-      itemId: "unavailable-pizza",
-      deliveryDate: new Date(Date.now() + 60_000).toISOString(),
-      address: "1 Main Street"
+    store.data.orders.push({
+      id: "ord-1",
+      customerId: customer.id,
+      vendorId: vendor.id,
+      status: "pending",
+      timeline: [{ status: "pending", at: new Date().toISOString() }]
     });
-    assert.equal(unavailable.status, 404);
-
-    const past = await postOrder({
-      itemId: "available-pizza",
-      deliveryDate: new Date(Date.now() - 60_000).toISOString(),
-      address: "1 Main Street"
-    });
-    assert.equal(past.status, 400);
-
-    const noAddress = await postOrder({
-      itemId: "available-pizza",
-      deliveryDate: new Date(Date.now() + 60_000).toISOString(),
-      address: "   "
-    });
-    assert.equal(noAddress.status, 400);
-
-    const response = await postOrder({
-      itemId: "available-pizza",
-      deliveryDate: new Date(Date.now() + 60_000).toISOString(),
-      address: "  1 Main Street  "
-    });
-    assert.equal(response.status, 201);
-    const { order } = await response.json();
-    assert.equal(order.address, "1 Main Street");
-    assert.equal(order.status, "pending");
-    assert.equal(store.data.orders.length, 1);
 
     const accepted = await updateOrder("accepted");
     assert.equal(accepted.status, 200);
@@ -318,10 +296,18 @@ test("customer orders require an available item, valid future delivery, and addr
   }
 });
 
-test("cart checkout validates every line before saving quantity-aware orders", async () => {
+test("cart checkout prices server-side items and creates a Stripe payment session", async () => {
   const customer = { id: "customer-1", name: "Customer", email: "customer@test.com", role: "customer", status: "active" };
   const vendor = { id: "vendor-1", name: "Oven", email: "vendor@test.com", role: "vendor", status: "active" };
   let orderId = 0;
+  let sessionOptions;
+  let stripeCalls = 0;
+  const stripe = new Stripe("sk_test_food_checkout");
+  stripe.checkout.sessions.create = async (options) => {
+    stripeCalls += 1;
+    sessionOptions = options;
+    return { id: "cs_food_checkout", url: "https://checkout.stripe.test/food" };
+  };
   const store = {
     data: {
       users: [customer, vendor],
@@ -337,25 +323,43 @@ test("cart checkout validates every line before saving quantity-aware orders", a
     async persist() { this.persistCount += 1; },
     nextId(prefix) { orderId += 1; return `${prefix}-${orderId}`; }
   };
-  const app = await createApp({ store, tokenSecret: "test-secret" });
+  const app = await createApp({
+    store,
+    tokenSecret: "test-secret",
+    stripeClient: stripe,
+    stripeWebhookSecret: "whsec_food_test"
+  });
   const { server, base } = await listen(app);
   const token = createToken(customer, "test-secret");
-  const checkout = (items) => fetch(`${base}/api/orders/checkout`, {
+  const deliveryDate = new Date(Date.now() + 60 * 60_000).toISOString();
+  const checkout = (items, overrides = {}) => fetch(`${base}/api/orders/checkout`, {
     method: "POST",
     headers: { "Content-Type": "application/json", Authorization: `Bearer ${token}` },
     body: JSON.stringify({
       items,
-      deliveryDate: new Date(Date.now() + 60 * 60_000).toISOString(),
-      address: "1 Main Street"
+      deliveryDate,
+      address: "1 Main Street",
+      ...overrides
     })
   });
   try {
+    const past = await checkout([{ itemId: "pizza-a", quantity: 1 }], {
+      deliveryDate: new Date(Date.now() - 60_000).toISOString()
+    });
+    assert.equal(past.status, 400);
+
+    const noAddress = await checkout([{ itemId: "pizza-a", quantity: 1 }], { address: " " });
+    assert.equal(noAddress.status, 400);
+
+    const invalidQuantity = await checkout([{ itemId: "pizza-a", quantity: 0 }]);
+    assert.equal(invalidQuantity.status, 400);
+
     const unavailable = await checkout([
       { itemId: "pizza-a", quantity: 2 },
       { itemId: "pizza-off", quantity: 1 }
     ]);
     assert.equal(unavailable.status, 404);
-    assert.equal(store.data.orders.length, 0);
+    assert.equal(store.data.pendingOrderCheckouts.length, 0);
     assert.equal(store.persistCount, 0);
 
     const response = await checkout([
@@ -363,15 +367,128 @@ test("cart checkout validates every line before saving quantity-aware orders", a
       { itemId: "pizza-b", quantity: 3 }
     ]);
     assert.equal(response.status, 201);
-    const { orders } = await response.json();
-    assert.deepEqual(orders.map((order) => [order.itemId, order.quantity, order.totalAmount]), [
-      ["pizza-a", 2, 24],
-      ["pizza-b", 3, 24]
+    assert.deepEqual(await response.json(), { url: "https://checkout.stripe.test/food" });
+    assert.deepEqual(sessionOptions.line_items.map((line) => [line.price_data.unit_amount, line.quantity]), [
+      [1200, 2],
+      [800, 3]
     ]);
-    assert.equal(orders[0].address, "1 Main Street");
-    assert.equal(orders[0].status, "pending");
-    assert.equal(store.data.orders.length, 2);
-    assert.equal(store.persistCount, 1);
+    assert.equal(sessionOptions.mode, "payment");
+    assert.deepEqual(sessionOptions.allowed_payment_method_types, ["card"]);
+    assert.equal(sessionOptions.metadata.customerId, customer.id);
+    assert.match(sessionOptions.success_url, /type=order/);
+    assert.equal(store.data.orders.length, 0);
+    assert.equal(store.data.pendingOrderCheckouts[0].amountTotalCents, 4800);
+    assert.equal(store.data.pendingOrderCheckouts[0].status, "pending");
+    assert.equal(store.persistCount, 2);
+    const retry = await checkout([
+      { itemId: "pizza-a", quantity: 2 },
+      { itemId: "pizza-b", quantity: 3 }
+    ]);
+    assert.equal(retry.status, 200);
+    assert.deepEqual(await retry.json(), { url: "https://checkout.stripe.test/food" });
+    assert.equal(stripeCalls, 1);
+    assert.equal(store.persistCount, 2);
+
+    const status = await fetch(`${base}/api/orders/checkout/cs_food_checkout/status`, {
+      headers: { Authorization: `Bearer ${token}` }
+    });
+    assert.equal(status.status, 200);
+    assert.equal((await status.json()).status, "pending");
+  } finally {
+    server.close();
+  }
+});
+
+test("verified Stripe order payments create orders once and expose customer payment status", async () => {
+  const customer = { id: "customer-1", name: "Customer", email: "customer@test.com", role: "customer", status: "active" };
+  const store = {
+    data: {
+      users: [customer],
+      menuItems: [],
+      orders: [],
+      transactions: [],
+      pendingOrderCheckouts: [{
+        id: "checkout-1",
+        customerId: customer.id,
+        customerName: customer.name,
+        items: [{ itemId: "pizza-a", itemName: "Pizza A", restaurant: "Oven", vendorId: "vendor-1", quantity: 2, unitAmount: 1200 }],
+        amountTotalCents: 2400,
+        currency: "usd",
+        deliveryDate: new Date(Date.now() + 60 * 60_000).toISOString(),
+        address: "1 Main Street",
+        message: "",
+        status: "pending",
+        stripeSessionId: "cs_order_payment",
+        orderIds: []
+      }]
+    },
+    persistCount: 0,
+    async persist() { this.persistCount += 1; },
+    nextId(prefix) { return `${prefix}-${this.data.orders.length + 1}`; }
+  };
+  const stripe = new Stripe("sk_test_food_webhook");
+  const app = await createApp({
+    store,
+    tokenSecret: "test-secret",
+    stripeClient: stripe,
+    stripeWebhookSecret: "whsec_food_test"
+  });
+  const { server, base } = await listen(app);
+  const token = createToken(customer, "test-secret");
+  const event = {
+    id: "evt_order_payment",
+    object: "event",
+    created: Math.floor(Date.now() / 1000),
+    data: {
+      object: {
+        id: "cs_order_payment",
+        object: "checkout.session",
+        mode: "payment",
+        payment_status: "paid",
+        amount_total: 2400,
+        currency: "usd",
+        client_reference_id: "checkout-1",
+        metadata: { checkoutId: "checkout-1", customerId: customer.id }
+      }
+    },
+    livemode: false,
+    pending_webhooks: 1,
+    type: "checkout.session.completed"
+  };
+  const sendWebhook = (paymentEvent) => {
+    const payload = JSON.stringify(paymentEvent);
+    return fetch(`${base}/api/stripe/webhook`, {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        "Stripe-Signature": stripeSignature(payload, "whsec_food_test")
+      },
+      body: payload
+    });
+  };
+
+  try {
+    const response = await sendWebhook(event);
+    assert.equal(response.status, 200);
+    assert.equal(store.data.orders.length, 1);
+    assert.equal(store.data.orders[0].quantity, 2);
+    assert.equal(store.data.orders[0].totalAmount, 24);
+    assert.equal(store.data.orders[0].paymentStatus, "paid");
+    assert.equal(store.data.pendingOrderCheckouts[0].status, "paid");
+
+    const distinctEvent = await sendWebhook({ ...event, id: "evt_order_payment_duplicate_session" });
+    assert.equal(distinctEvent.status, 200);
+    assert.equal(store.data.orders.length, 1);
+
+    const status = await fetch(`${base}/api/orders/checkout/cs_order_payment/status`, {
+      headers: { Authorization: `Bearer ${token}` }
+    });
+    assert.equal(status.status, 200);
+    assert.deepEqual(await status.json(), {
+      status: "paid",
+      orderIds: ["ord-1"],
+      items: [{ itemId: "pizza-a", quantity: 2 }]
+    });
   } finally {
     server.close();
   }
