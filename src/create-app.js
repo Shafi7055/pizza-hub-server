@@ -294,6 +294,9 @@ export async function createApp(options = {}) {
             };
             store.data.users.push(user);
             await store.persist();
+          } else if (!user.image && session.user.image) {
+            user.image = session.user.image;
+            await store.persist();
           }
         }
       }

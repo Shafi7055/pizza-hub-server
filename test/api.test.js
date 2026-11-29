@@ -784,8 +784,14 @@ test("file-backed auth supports registration and sign-in when Better Auth is dis
 });
 
 test("Better Auth sessions authenticate API requests and are mirrored into app state", async () => {
+  const googleImage = "https://lh3.googleusercontent.com/test-avatar";
   const store = {
-    data: { users: [], menuItems: [], orders: [], transactions: [] },
+    data: {
+      users: [{ id: "better-auth-user", name: "New Customer", email: "customer@test.com", role: "customer", status: "active" }],
+      menuItems: [],
+      orders: [],
+      transactions: []
+    },
     persisted: false,
     async persist() { this.persisted = true; },
     nextId(prefix) { return `${prefix}-1`; }
@@ -800,6 +806,7 @@ test("Better Auth sessions authenticate API requests and are mirrored into app s
             name: "New Customer",
             email: "customer@test.com",
             role: "customer",
+            image: googleImage,
             createdAt: new Date("2025-01-01T00:00:00.000Z")
           }
         };
@@ -811,9 +818,52 @@ test("Better Auth sessions authenticate API requests and are mirrored into app s
   try {
     const response = await fetch(`${base}/api/auth/me`);
     assert.equal(response.status, 200);
-    assert.equal((await response.json()).user.id, "better-auth-user");
+    const { user } = await response.json();
+    assert.equal(user.id, "better-auth-user");
+    assert.equal(user.image, googleImage);
     assert.equal(store.data.users[0].role, "customer");
+    assert.equal(store.data.users[0].image, googleImage);
     assert.equal(store.persisted, true);
+  } finally {
+    server.close();
+  }
+});
+
+test("customers can save, list, and remove approved menu favorites", async () => {
+  const customer = { id: "customer-1", name: "Customer", email: "customer@test.com", role: "customer", status: "active" };
+  const store = {
+    data: {
+      users: [customer],
+      menuItems: [
+        { id: "approved-pizza", name: "Approved Pizza", status: "approved" },
+        { id: "pending-pizza", name: "Pending Pizza", status: "pending" }
+      ],
+      orders: [],
+      transactions: []
+    },
+    async persist() {},
+    nextId(prefix) { return `${prefix}-1`; }
+  };
+  const app = await createApp({ store, tokenSecret: "test-secret" });
+  const { server, base } = await listen(app);
+  const headers = { Authorization: `Bearer ${createToken(customer, "test-secret")}` };
+  try {
+    const saved = await fetch(`${base}/api/favorites/approved-pizza`, { method: "POST", headers });
+    assert.equal(saved.status, 201);
+
+    const duplicate = await fetch(`${base}/api/favorites/approved-pizza`, { method: "POST", headers });
+    assert.equal(duplicate.status, 201);
+    assert.equal(store.data.favorites.length, 1);
+
+    const pending = await fetch(`${base}/api/favorites/pending-pizza`, { method: "POST", headers });
+    assert.equal(pending.status, 404);
+
+    const listing = await fetch(`${base}/api/favorites`, { headers });
+    assert.deepEqual((await listing.json()).items.map((item) => item.id), ["approved-pizza"]);
+
+    const removed = await fetch(`${base}/api/favorites/approved-pizza`, { method: "DELETE", headers });
+    assert.equal(removed.status, 200);
+    assert.deepEqual((await (await fetch(`${base}/api/favorites`, { headers })).json()).items, []);
   } finally {
     server.close();
   }
