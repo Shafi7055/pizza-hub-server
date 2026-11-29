@@ -674,6 +674,85 @@ test("existing menu items use the vendor's current restaurant name in public res
   }
 });
 
+test("Mongo-backed menu updates remain visible across server instances", async () => {
+  const vendor = {
+    id: "vendor-1",
+    name: "Vendor Contact",
+    businessName: "Vendorian Pizzala",
+    email: "vendor@test.com",
+    role: "vendor",
+    status: "active",
+    subscriptionPlan: "free"
+  };
+  const admin = { id: "admin-1", name: "Admin", email: "admin@test.com", role: "admin", status: "active" };
+  let document = {
+    _id: "main",
+    data: { users: [vendor, admin], menuItems: [], orders: [], transactions: [] }
+  };
+  const database = {
+    collection(name) {
+      assert.equal(name, "pizzaHubAppState");
+      return {
+        async findOne() { return structuredClone(document); },
+        async insertOne(value) { document = structuredClone(value); },
+        async updateOne(filter, update) {
+          document = { _id: filter._id, ...structuredClone(update.$set) };
+        }
+      };
+    }
+  };
+  const vendorStore = await createStore(database);
+  const adminStore = await createStore(database);
+  const vendorApp = await createApp({ store: vendorStore, tokenSecret: "test-secret" });
+  const adminApp = await createApp({ store: adminStore, tokenSecret: "test-secret" });
+  const vendorServer = await listen(vendorApp);
+  const adminServer = await listen(adminApp);
+  const vendorHeaders = {
+    "Content-Type": "application/json",
+    Authorization: `Bearer ${createToken(vendor, "test-secret")}`
+  };
+  const adminHeaders = {
+    "Content-Type": "application/json",
+    Authorization: `Bearer ${createToken(admin, "test-secret")}`
+  };
+
+  try {
+    const submitted = await fetch(`${vendorServer.base}/api/vendor/menu`, {
+      method: "POST",
+      headers: vendorHeaders,
+      body: JSON.stringify({
+        name: "Aguner Pizzs",
+        category: "Classic",
+        description: "Test listing",
+        price: 15,
+        location: "Dhaka",
+        image: "https://example.com/aguner-pizzs.jpg"
+      })
+    });
+    assert.equal(submitted.status, 201);
+    const { item } = await submitted.json();
+
+    const reviewQueue = await fetch(`${adminServer.base}/api/admin/menu`, { headers: adminHeaders });
+    assert.ok((await reviewQueue.json()).items.some((entry) => entry.id === item.id));
+
+    const approval = await fetch(`${adminServer.base}/api/admin/menu/${item.id}`, {
+      method: "PATCH",
+      headers: adminHeaders,
+      body: JSON.stringify({ status: "approved" })
+    });
+    assert.equal(approval.status, 200);
+    assert.equal((await approval.json()).item.availability, "available");
+
+    const publicMenu = await fetch(`${vendorServer.base}/api/menu?query=Aguner%20Pizzs`);
+    const { items } = await publicMenu.json();
+    assert.equal(items.length, 1);
+    assert.equal(items[0].vendor, "Vendorian Pizzala");
+  } finally {
+    vendorServer.server.close();
+    adminServer.server.close();
+  }
+});
+
 test("vendor menu updates reject invalid fields without mutating the item", async () => {
   const vendor = { id: "vendor-1", name: "Little Oven", email: "vendor@test.com", role: "vendor", status: "active", subscriptionPlan: "premium" };
   const item = {

@@ -68,10 +68,29 @@ async function loadFileState() {
   }
 }
 
+function ensureStateShape(state) {
+  state.favorites ||= [];
+  state.reviews ||= [];
+  state.emailNotifications ||= [];
+  state.processedStripeEvents ||= [];
+  state.pendingOrderCheckouts ||= [];
+  return state;
+}
+
 export async function createStore(database) {
   const collection = database?.collection("pizzaHubAppState");
   const savedState = collection ? await collection.findOne({ _id: "main" }) : null;
-  const state = savedState?.data || await loadFileState();
+  const state = ensureStateShape(savedState?.data || await loadFileState());
+  const refresh = collection
+    ? async () => {
+        const latestState = await collection.findOne({ _id: "main" });
+        if (latestState?.data) {
+          for (const key of Object.keys(state)) delete state[key];
+          Object.assign(state, latestState.data);
+        }
+        ensureStateShape(state);
+      }
+    : async () => {};
   const persist = collection
     ? async () => collection.updateOne({ _id: "main" }, { $set: { data: state } }, { upsert: true })
     : async () => writeFile(dataFile, JSON.stringify(state, null, 2));
@@ -82,6 +101,7 @@ export async function createStore(database) {
 
   return {
     data: state,
+    refresh,
     persist,
     nextId(prefix) {
       return `${prefix}-${crypto.randomUUID().slice(0, 8)}`;

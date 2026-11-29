@@ -39,6 +39,15 @@ export async function createApp(options = {}) {
     origin: allowedOrigin === "*" ? "*" : allowedOrigin.split(",").map((value) => value.trim()),
     credentials: true,
   }));
+  app.use(async (req, res, next) => {
+    if (typeof store.refresh !== "function") return next();
+    try {
+      await store.refresh();
+      next();
+    } catch (error) {
+      next(error);
+    }
+  });
   if (auth) app.all("/api/better-auth/*", toNodeHandler(auth));
 
   function stripeObjectId(value) {
