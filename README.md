@@ -16,6 +16,19 @@ Copy `.env.example` to `.env` and replace the example secrets with unique values
 
 Set `NEXT_PUBLIC_API_URL=http://localhost:3002` in the client environment (see the client `.env.example`). ImgBB and SMTP settings are optional integrations.
 
+## Deploying the API to Vercel
+
+Deploy this repository with its root directory set to the repository root. Requests under `/api/*` are handled by the Vercel function in `api/[...path].js`; do not use `src/server.js` as the Vercel function entry point. Configure these environment variables in the server's Vercel project:
+
+- `MONGODB_URI` — the production MongoDB connection string.
+- `BETTER_AUTH_SECRET` — a private random secret of at least 32 characters.
+- `BETTER_AUTH_URL` — the server's stable public HTTPS origin, without a trailing slash.
+- `CLIENT_ORIGIN` — the client's public HTTPS origin, without a trailing slash.
+- `GOOGLE_CLIENT_ID` and `GOOGLE_CLIENT_SECRET` — the Google OAuth web-client credentials.
+- `JWT_SECRET` — a separate private random secret for the demo-account tokens.
+
+Set `NEXT_PUBLIC_API_URL` in the client Vercel project to the same server origin and redeploy the client. In Google Cloud, add the client origin as an authorized JavaScript origin and `${BETTER_AUTH_URL}/api/better-auth/callback/google` as an authorized redirect URI. Ensure Vercel Deployment Protection does not block public browser/API requests to the configured server domain.
+
 ## Stripe payments
 
 Set these values in the server `.env`:
