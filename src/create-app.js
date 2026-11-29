@@ -7,6 +7,75 @@ import { createStore, hashPassword, verifyPassword } from "./store.js";
 import { createToken, verifyToken } from "./auth.js";
 import { isSupportedImage, uploadImageToImgBB } from "./image-upload.js";
 
+function prepareCartOrder(body, customer, store) {
+  const { items, deliveryDate, address, message = "" } = body || {};
+  if (!Array.isArray(items) || items.length === 0 || items.length > 50) {
+    return { error: { status: 400, message: "Add between 1 and 50 menu items to your cart" } };
+  }
+
+  const deliveryTimestamp = typeof deliveryDate === "string" ? Date.parse(deliveryDate) : NaN;
+  if (!Number.isFinite(deliveryTimestamp) || deliveryTimestamp <= Date.now()) {
+    return { error: { status: 400, message: "Choose a valid future delivery date and time" } };
+  }
+  const deliveryAddress = String(address || "").trim();
+  if (!deliveryAddress) return { error: { status: 400, message: "Delivery address is required" } };
+  if (deliveryAddress.length > 500) {
+    return { error: { status: 400, message: "Delivery address must be 500 characters or fewer" } };
+  }
+  const orderMessage = typeof message === "string" ? message.trim() : "";
+  if (orderMessage.length > 500) {
+    return { error: { status: 400, message: "Order notes must be 500 characters or fewer" } };
+  }
+
+  const seenItemIds = new Set();
+  const orderLines = [];
+  let amountTotalCents = 0;
+  for (const line of items) {
+    const itemId = typeof line?.itemId === "string" ? line.itemId : "";
+    const quantity = Number(line?.quantity);
+    if (!itemId || seenItemIds.has(itemId) || !Number.isInteger(quantity) || quantity < 1 || quantity > 99) {
+      return { error: { status: 400, message: "Cart items must have unique menu IDs and quantities from 1 to 99" } };
+    }
+    seenItemIds.add(itemId);
+
+    const item = store.data.menuItems.find((entry) =>
+      entry.id === itemId && entry.status === "approved" && entry.availability === "available"
+    );
+    if (!item) return { error: { status: 404, message: "A menu item in your cart is no longer available" } };
+    if (item.vendorId === customer.id) {
+      return { error: { status: 400, message: "Vendors cannot order their own menu items" } };
+    }
+    const unitAmount = Math.round(Number(item.price) * 100);
+    if (!Number.isSafeInteger(unitAmount) || unitAmount < 50) {
+      return { error: { status: 400, message: "A menu item has an invalid or too-low order amount" } };
+    }
+    amountTotalCents += unitAmount * quantity;
+    if (!Number.isSafeInteger(amountTotalCents) || amountTotalCents > 99_999_999) {
+      return { error: { status: 400, message: "The cart total exceeds the supported order limit" } };
+    }
+    orderLines.push({ item, quantity, unitAmount });
+  }
+
+  const canonicalDeliveryDate = new Date(deliveryTimestamp).toISOString();
+  const duplicate = orderLines.some(({ item }) => store.data.orders.some((entry) =>
+    entry.customerId === customer.id &&
+    entry.itemId === item.id &&
+    entry.deliveryDate === canonicalDeliveryDate &&
+    ["pending", "accepted"].includes(entry.status)
+  ));
+  if (duplicate) {
+    return { error: { status: 409, message: "An active order already exists for a cart item and delivery date" } };
+  }
+
+  return {
+    orderLines,
+    amountTotalCents,
+    canonicalDeliveryDate,
+    deliveryAddress,
+    orderMessage,
+  };
+}
+
 export async function createApp(options = {}) {
   const app = express();
   const store = options.store || await createStore();
@@ -556,57 +625,10 @@ export async function createApp(options = {}) {
 
     let checkout;
     try {
-      const { items, deliveryDate, address, message = "" } = req.body;
-      if (!Array.isArray(items) || items.length === 0 || items.length > 50) {
-        return res.status(400).json({ message: "Add between 1 and 50 menu items to your cart" });
-      }
-
-      const deliveryTimestamp = typeof deliveryDate === "string" ? Date.parse(deliveryDate) : NaN;
-      if (!Number.isFinite(deliveryTimestamp) || deliveryTimestamp <= Date.now()) {
-        return res.status(400).json({ message: "Choose a valid future delivery date and time" });
-      }
-      const deliveryAddress = String(address || "").trim();
-      if (!deliveryAddress) return res.status(400).json({ message: "Delivery address is required" });
-      if (deliveryAddress.length > 500) return res.status(400).json({ message: "Delivery address must be 500 characters or fewer" });
-      const orderMessage = typeof message === "string" ? message.trim() : "";
-      if (orderMessage.length > 500) return res.status(400).json({ message: "Order notes must be 500 characters or fewer" });
-
-      const seenItemIds = new Set();
-      const orderLines = [];
-      let amountTotalCents = 0;
-      for (const line of items) {
-        const itemId = typeof line?.itemId === "string" ? line.itemId : "";
-        const quantity = Number(line?.quantity);
-        if (!itemId || seenItemIds.has(itemId) || !Number.isInteger(quantity) || quantity < 1 || quantity > 99) {
-          return res.status(400).json({ message: "Cart items must have unique menu IDs and quantities from 1 to 99" });
-        }
-        seenItemIds.add(itemId);
-
-        const item = store.data.menuItems.find((entry) =>
-          entry.id === itemId && entry.status === "approved" && entry.availability === "available"
-        );
-        if (!item) return res.status(404).json({ message: "A menu item in your cart is no longer available" });
-        if (item.vendorId === req.user.id) return res.status(400).json({ message: "Vendors cannot order their own menu items" });
-        const unitAmount = Math.round(Number(item.price) * 100);
-        if (!Number.isSafeInteger(unitAmount) || unitAmount < 50) {
-          return res.status(400).json({ message: "A menu item has an invalid or too-low payment amount" });
-        }
-        amountTotalCents += unitAmount * quantity;
-        if (!Number.isSafeInteger(amountTotalCents) || amountTotalCents > 99_999_999) {
-          return res.status(400).json({ message: "The cart total exceeds the supported payment limit" });
-        }
-        orderLines.push({ item, quantity, unitAmount });
-      }
+      const prepared = prepareCartOrder(req.body, req.user, store);
+      if (prepared.error) return res.status(prepared.error.status).json({ message: prepared.error.message });
+      const { orderLines, amountTotalCents, canonicalDeliveryDate, deliveryAddress, orderMessage } = prepared;
       if (amountTotalCents < 50) return res.status(400).json({ message: "The cart total is below the minimum card payment" });
-
-      const canonicalDeliveryDate = new Date(deliveryTimestamp).toISOString();
-      const duplicate = orderLines.some(({ item }) => store.data.orders.some((entry) =>
-        entry.customerId === req.user.id &&
-        entry.itemId === item.id &&
-        entry.deliveryDate === canonicalDeliveryDate &&
-        ["pending", "accepted"].includes(entry.status)
-      ));
-      if (duplicate) return res.status(409).json({ message: "An active order already exists for a cart item and delivery date" });
 
       const now = new Date().toISOString();
       const requestedItems = orderLines
@@ -698,8 +720,40 @@ export async function createApp(options = {}) {
     }
   });
 
+  app.post("/api/orders/place", authenticate, authorize("customer"), async (req, res, next) => {
+    try {
+      const prepared = prepareCartOrder(req.body, req.user, store);
+      if (prepared.error) return res.status(prepared.error.status).json({ message: prepared.error.message });
+      const { orderLines, canonicalDeliveryDate, deliveryAddress, orderMessage } = prepared;
+      const createdAt = new Date().toISOString();
+      const orders = orderLines.map(({ item, quantity, unitAmount }) => ({
+        id: store.nextId("ord"),
+        customerId: req.user.id,
+        customerName: req.user.name,
+        vendorId: item.vendorId,
+        itemId: item.id,
+        itemName: item.name,
+        restaurant: item.vendor,
+        quantity,
+        unitPrice: unitAmount / 100,
+        totalAmount: Number((unitAmount * quantity / 100).toFixed(2)),
+        deliveryDate: canonicalDeliveryDate,
+        address: deliveryAddress,
+        message: orderMessage,
+        status: "pending",
+        paymentStatus: "unpaid",
+        paymentProvider: "pay_later",
+        createdAt,
+        timeline: [{ status: "pending", at: createdAt }],
+      }));
+      store.data.orders.push(...orders);
+      await store.persist();
+      res.status(201).json({ orders });
+    } catch (error) { next(error); }
+  });
+
   app.post("/api/orders", authenticate, authorize("customer"), (req, res) => {
-    res.status(409).json({ message: "Orders must be placed through Stripe checkout from your bag." });
+    res.status(409).json({ message: "Orders must be submitted through a checkout option from your bag." });
   });
 
   app.get("/api/orders/checkout/:sessionId/status", authenticate, authorize("customer"), (req, res) => {

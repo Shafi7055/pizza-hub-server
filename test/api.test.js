@@ -310,7 +310,7 @@ test("direct unpaid order submissions are rejected and vendor status updates rem
   try {
     const response = await postOrder();
     assert.equal(response.status, 409);
-    assert.match((await response.json()).message, /Stripe checkout/);
+    assert.match((await response.json()).message, /checkout option from your bag/);
     assert.equal(store.data.orders.length, 0);
 
     store.data.orders.push({
@@ -328,6 +328,87 @@ test("direct unpaid order submissions are rejected and vendor status updates rem
     const delivered = await updateOrder("delivered");
     assert.equal(delivered.status, 200);
     assert.deepEqual(store.data.orders[0].timeline.map((entry) => entry.status), ["pending", "accepted", "delivered"]);
+  } finally {
+    server.close();
+  }
+});
+
+test("customers can place unpaid pending cart orders visible to themselves and admins", async () => {
+  const customer = { id: "customer-1", name: "Customer", email: "customer@test.com", role: "customer", status: "active" };
+  const otherCustomer = { id: "customer-2", name: "Other Customer", email: "other@test.com", role: "customer", status: "active" };
+  const admin = { id: "admin-1", name: "Admin", email: "admin@test.com", role: "admin", status: "active" };
+  const vendor = { id: "vendor-1", name: "Oven", email: "vendor@test.com", role: "vendor", status: "active" };
+  const secondVendor = { id: "vendor-2", name: "Second Oven", email: "second@test.com", role: "vendor", status: "active" };
+  let orderId = 0;
+  const store = {
+    data: {
+      users: [customer, otherCustomer, admin, vendor, secondVendor],
+      menuItems: [
+        { id: "pizza-a", name: "Pizza A", price: 12, vendor: "Oven", vendorId: vendor.id, status: "approved", availability: "available" },
+        { id: "pizza-b", name: "Pizza B", price: 8, vendor: "Second Oven", vendorId: secondVendor.id, status: "approved", availability: "available" },
+        { id: "pizza-off", name: "Unavailable Pizza", price: 8, vendor: "Oven", vendorId: vendor.id, status: "approved", availability: "unavailable" }
+      ],
+      orders: [],
+      transactions: []
+    },
+    persistCount: 0,
+    async persist() { this.persistCount += 1; },
+    nextId(prefix) { orderId += 1; return `${prefix}-${orderId}`; }
+  };
+  const app = await createApp({ store, tokenSecret: "test-secret" });
+  const { server, base } = await listen(app);
+  const tokenFor = (user) => createToken(user, "test-secret");
+  const deliveryDate = new Date(Date.now() + 60 * 60_000).toISOString();
+  const placeOrder = (token, items) => fetch(`${base}/api/orders/place`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json", Authorization: `Bearer ${token}` },
+    body: JSON.stringify({
+      items,
+      deliveryDate,
+      address: "  1 Main Street  ",
+      message: "  Ring the bell  "
+    })
+  });
+  const listOrders = (token) => fetch(`${base}/api/orders`, {
+    headers: { Authorization: `Bearer ${token}` }
+  });
+
+  try {
+    const invalidCart = await placeOrder(tokenFor(customer), [
+      { itemId: "pizza-a", quantity: 1 },
+      { itemId: "pizza-off", quantity: 1 }
+    ]);
+    assert.equal(invalidCart.status, 404);
+    assert.equal(store.data.orders.length, 0);
+    assert.equal(store.persistCount, 0);
+
+    const cartItems = [{ itemId: "pizza-a", quantity: 2 }, { itemId: "pizza-b", quantity: 1 }];
+    const response = await placeOrder(tokenFor(customer), cartItems);
+    assert.equal(response.status, 201);
+    const { orders } = await response.json();
+    assert.equal(orders.length, 2);
+    assert.equal(orders[0].status, "pending");
+    assert.equal(orders[0].paymentStatus, "unpaid");
+    assert.equal(orders[0].paymentProvider, "pay_later");
+    assert.equal(orders[0].totalAmount, 24);
+    assert.equal(orders[1].restaurant, "Second Oven");
+    assert.equal(orders[1].totalAmount, 8);
+    assert.equal(orders[0].address, "1 Main Street");
+    assert.equal(orders[0].message, "Ring the bell");
+    assert.deepEqual(orders[0].timeline.map((entry) => entry.status), ["pending"]);
+    assert.equal(store.persistCount, 1);
+
+    const customerOrders = await listOrders(tokenFor(customer));
+    assert.equal((await customerOrders.json()).orders.length, 2);
+    const otherCustomerOrders = await listOrders(tokenFor(otherCustomer));
+    assert.deepEqual((await otherCustomerOrders.json()).orders, []);
+    const adminOrders = await listOrders(tokenFor(admin));
+    assert.equal((await adminOrders.json()).orders.length, 2);
+
+    const duplicate = await placeOrder(tokenFor(customer), cartItems);
+    assert.equal(duplicate.status, 409);
+    assert.equal(store.data.orders.length, 2);
+    assert.equal(store.persistCount, 1);
   } finally {
     server.close();
   }
