@@ -584,7 +584,7 @@ test("unknown expired payment sessions are acknowledged without creating orders"
 });
 
 test("vendor menu submissions are validated and remain hidden until approval", async () => {
-  const vendor = { id: "vendor-1", name: "Little Oven", email: "vendor@test.com", role: "vendor", status: "active", subscriptionPlan: "free" };
+  const vendor = { id: "vendor-1", name: "Vendor Contact", businessName: "Vendorian Pizzala", email: "vendor@test.com", role: "vendor", status: "active", subscriptionPlan: "free" };
   const store = {
     data: { users: [vendor], menuItems: [], orders: [], transactions: [] },
     persisted: false,
@@ -609,6 +609,7 @@ test("vendor menu submissions are validated and remain hidden until approval", a
     assert.equal(item.name, "Garden Slice");
     assert.equal(item.description, "Fresh basil");
     assert.equal(item.location, "Downtown");
+    assert.equal(item.vendor, "Vendorian Pizzala");
     assert.equal(item.status, "pending");
     assert.equal(item.availability, "unavailable");
     assert.ok(Number.isFinite(Date.parse(item.createdAt)));
@@ -616,6 +617,58 @@ test("vendor menu submissions are validated and remain hidden until approval", a
 
     const menu = await fetch(`${base}/api/menu`);
     assert.deepEqual((await menu.json()).items, []);
+  } finally {
+    server.close();
+  }
+});
+
+test("existing menu items use the vendor's current restaurant name in public results and search", async () => {
+  const vendor = {
+    id: "vendor-1",
+    name: "Vendor Contact",
+    businessName: "Little Oven Pizzeria",
+    email: "vendor@test.com",
+    role: "vendor",
+    status: "active"
+  };
+  const item = {
+    id: "menu-1",
+    name: "Naga Burger",
+    category: "Veggie",
+    description: "Spicy burger",
+    price: 20,
+    vendor: "Little Oven Pizzeria",
+    vendorId: vendor.id,
+    status: "approved",
+    availability: "available"
+  };
+  const store = {
+    data: { users: [vendor], menuItems: [item], orders: [], transactions: [] },
+    async persist() {},
+    nextId(prefix) { return `${prefix}-1`; }
+  };
+  const app = await createApp({ store, tokenSecret: "test-secret" });
+  const { server, base } = await listen(app);
+  const headers = {
+    "Content-Type": "application/json",
+    Authorization: `Bearer ${createToken(vendor, "test-secret")}`
+  };
+  try {
+    const update = await fetch(`${base}/api/auth/profile`, {
+      method: "PATCH",
+      headers,
+      body: JSON.stringify({ businessName: "Vendorian Pizzala" })
+    });
+    assert.equal(update.status, 200);
+    assert.equal(item.vendor, "Vendorian Pizzala");
+
+    const menu = await fetch(`${base}/api/menu?query=Vendorian%20Pizzala`);
+    const { items } = await menu.json();
+    assert.equal(items.length, 1);
+    assert.equal(items[0].vendor, "Vendorian Pizzala");
+
+    const detail = await fetch(`${base}/api/menu/menu-1`);
+    assert.equal((await detail.json()).item.vendor, "Vendorian Pizzala");
   } finally {
     server.close();
   }

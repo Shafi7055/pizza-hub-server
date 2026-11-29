@@ -274,6 +274,11 @@ export async function createApp(options = {}) {
   app.use(express.json({ limit: "1mb" }));
 
   const publicUser = ({ passwordHash, ...user }) => user;
+  const vendorNameFor = (item) => {
+    const vendor = store.data.users.find((user) => user.id === item.vendorId && user.role === "vendor");
+    return vendor?.businessName || vendor?.name || item.vendor;
+  };
+  const publicMenuItem = (item) => ({ ...item, vendor: vendorNameFor(item) });
 
   async function authenticate(req, res, next) {
     try {
@@ -385,6 +390,12 @@ export async function createApp(options = {}) {
       }
       if (!foundField) return res.status(400).json({ message: "Provide at least one profile field to update" });
       Object.assign(req.user, updates);
+      if (req.user.role === "vendor" && (Object.hasOwn(updates, "name") || Object.hasOwn(updates, "businessName"))) {
+        const vendorName = req.user.businessName || req.user.name;
+        for (const item of store.data.menuItems) {
+          if (item.vendorId === req.user.id) item.vendor = vendorName;
+        }
+      }
       await store.persist();
       res.json({ user: publicUser(req.user) });
     } catch (error) { next(error); }
@@ -397,17 +408,17 @@ export async function createApp(options = {}) {
     if (location && location !== "All locations") items = items.filter((item) => item.location === location);
     if (query) {
       const normalized = String(query).toLowerCase();
-      items = items.filter((item) => [item.name, item.description, item.vendor].some((value) => String(value).toLowerCase().includes(normalized)));
+      items = items.filter((item) => [item.name, item.description, vendorNameFor(item)].some((value) => String(value).toLowerCase().includes(normalized)));
     }
     if (sort === "price-asc") items = [...items].sort((a, b) => a.price - b.price);
     if (sort === "price-desc") items = [...items].sort((a, b) => b.price - a.price);
-    res.json({ items });
+    res.json({ items: items.map(publicMenuItem) });
   });
 
   app.get("/api/menu/:id", (req, res) => {
     const item = store.data.menuItems.find((entry) => entry.id === req.params.id && entry.status === "approved" && entry.availability === "available");
     if (!item) return res.status(404).json({ message: "Menu item not found" });
-    res.json({ item });
+    res.json({ item: publicMenuItem(item) });
   });
 
   app.get("/api/vendor/menu", authenticate, authorize("vendor", "admin"), (req, res) => {
@@ -429,7 +440,7 @@ export async function createApp(options = {}) {
       }
       const numericPrice = Number(price);
       if (!Number.isFinite(numericPrice) || numericPrice < 0) return res.status(400).json({ message: "Price must be a valid nonnegative number" });
-      const item = { id: store.nextId("menu"), name: itemName, category: itemCategory, description: itemDescription, price: numericPrice, rating: "New", time: "25-30 min", tag: "New", location: itemLocation, vendor: req.user.name, vendorId: req.user.id, image: String(image || "").trim(), status: "pending", availability: "unavailable", createdAt: new Date().toISOString() };
+      const item = { id: store.nextId("menu"), name: itemName, category: itemCategory, description: itemDescription, price: numericPrice, rating: "New", time: "25-30 min", tag: "New", location: itemLocation, vendor: req.user.businessName || req.user.name, vendorId: req.user.id, image: String(image || "").trim(), status: "pending", availability: "unavailable", createdAt: new Date().toISOString() };
       store.data.menuItems.push(item);
       await store.persist();
       res.status(201).json({ item });
