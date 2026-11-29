@@ -1,5 +1,5 @@
 import { MongoClient } from "mongodb";
-import { createApp } from "./app.js";
+import { createApp } from "./create-app.js";
 import { createAuth } from "./better-auth.js";
 import { createStore } from "./store.js";
 

@@ -18,7 +18,7 @@ Set `NEXT_PUBLIC_API_URL=http://localhost:3002` in the client environment (see t
 
 ## Deploying the API to Vercel
 
-Deploy this repository with its root directory set to the repository root. Requests under `/api/*` are handled by the Vercel function in `api/[...path].js`; do not use `src/server.js` as the Vercel function entry point. Configure these environment variables in the server's Vercel project:
+Deploy this repository with its root directory set to the repository root. Vercel detects the Express app exported from `src/index.js` and serves all API routes through one function. Configure these environment variables in the server's Vercel project:
 
 - `MONGODB_URI` — the production MongoDB connection string.
 - `BETTER_AUTH_SECRET` — a private random secret of at least 32 characters.
