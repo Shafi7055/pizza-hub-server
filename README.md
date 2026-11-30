@@ -48,9 +48,9 @@ Copy the `whsec_...` value printed by the CLI into `STRIPE_WEBHOOK_SECRET`, then
 
 For profile image uploads, set a valid `IMGBB_API_KEY` in the server `.env` (never in a `NEXT_PUBLIC_` client variable) and restart the API after changing it. The API reports ImgBB's rejection reason when an upload fails.
 
-## Demo accounts
+## Local seed accounts
 
-Seeded accounts use password `password`:
+When `MONGODB_URI` is unset, the local file-store seed accounts use password `password`:
 
 - `admin@pizzahub.example` / admin
 - `hello@littleoven.example` / vendor

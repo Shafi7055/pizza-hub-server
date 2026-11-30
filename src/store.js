@@ -32,11 +32,7 @@ const seed = {
   orders: [
     { id: "ord-001", customerId: "usr-customer", customerName: "Jamie R.", vendorId: "usr-vendor", itemId: "smoky-pepperoni", itemName: "Smoky Pepperoni", restaurant: "Brick & Basil", deliveryDate: "Nov 20, 7:00 PM", address: "Northside", status: "pending", createdAt: "2025-11-18T12:00:00.000Z" }
   ],
-  transactions: [
-    { id: "txn-001", restaurant: "Brick & Basil", plan: "Premium", amount: 19, date: "Nov 18, 2025", status: "succeeded" },
-    { id: "txn-002", restaurant: "Greenhouse Pizza Co.", plan: "Premium", amount: 19, date: "Nov 17, 2025", status: "pending" },
-    { id: "txn-003", restaurant: "Little Oven Pizzeria", plan: "Premium", amount: 19, date: "Nov 16, 2025", status: "failed" }
-  ]
+  transactions: []
 };
 
 export const demoMenuItems = seed.menuItems.slice(3);

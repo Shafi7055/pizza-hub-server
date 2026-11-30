@@ -44,6 +44,61 @@ test("health and public menu endpoints work", async () => {
   }
 });
 
+test("admin transaction ledger excludes sample records without Stripe references", async () => {
+  const admin = { id: "admin", name: "Admin", email: "admin@test.com", passwordHash: "", role: "admin", status: "active" };
+  const store = {
+    data: {
+      users: [admin],
+      menuItems: [],
+      orders: [],
+      transactions: [
+        { id: "sample-001", restaurant: "Sample Restaurant", amount: 19, status: "succeeded" },
+        { id: "txn-verified", restaurant: "Verified Restaurant", amount: 19, status: "succeeded", stripeSessionId: "cs_test_verified" }
+      ]
+    },
+    async persist() {},
+    nextId(prefix) { return `${prefix}-1`; }
+  };
+  const app = await createApp({ store, tokenSecret: "test-secret" });
+  const { server, base } = await listen(app);
+  try {
+    const response = await fetch(`${base}/api/admin/transactions`, {
+      headers: { Authorization: `Bearer ${createToken(admin, "test-secret")}` }
+    });
+    assert.equal(response.status, 200);
+    const { transactions } = await response.json();
+    assert.deepEqual(transactions.map((entry) => entry.id), ["txn-verified"]);
+  } finally {
+    server.close();
+  }
+});
+
+test("legacy password login is disabled when Better Auth is configured", async () => {
+  const admin = { id: "admin", name: "Admin", email: "admin@test.com", passwordHash: "", role: "admin", status: "active" };
+  const store = {
+    data: { users: [admin], menuItems: [], orders: [], transactions: [] },
+    async persist() {},
+    nextId(prefix) { return `${prefix}-1`; }
+  };
+  const app = await createApp({
+    store,
+    tokenSecret: "test-secret",
+    auth: { api: { getSession: async () => null } }
+  });
+  const { server, base } = await listen(app);
+  try {
+    const response = await fetch(`${base}/api/auth/login`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ email: admin.email, password: "password" })
+    });
+    assert.equal(response.status, 410);
+    assert.match((await response.json()).message, /Better Auth/);
+  } finally {
+    server.close();
+  }
+});
+
 test("Stripe Checkout creates a vendor subscription session", async () => {
   const vendor = { id: "vendor-1", name: "Little Oven", email: "vendor@test.com", role: "vendor", status: "active", subscriptionPlan: "free" };
   const store = {

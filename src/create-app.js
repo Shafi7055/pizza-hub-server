@@ -440,6 +440,9 @@ export async function createApp(options = {}) {
   });
 
   app.post("/api/auth/login", async (req, res) => {
+    if (auth) {
+      return res.status(410).json({ message: "Email and password sign-in is handled by Better Auth" });
+    }
     const { email, password } = req.body;
     const user = store.data.users.find((entry) => entry.email.toLowerCase() === String(email || "").toLowerCase());
     if (!user || user.status !== "active" || !verifyPassword(password || "", user.passwordHash)) {
@@ -849,7 +852,10 @@ export async function createApp(options = {}) {
     } catch (error) { next(error); }
   });
 
-  app.get("/api/admin/transactions", authenticate, authorize("admin"), (req, res) => res.json({ transactions: store.data.transactions }));
+  app.get("/api/admin/transactions", authenticate, authorize("admin"), (req, res) => {
+    const transactions = store.data.transactions.filter((entry) => entry.stripeSessionId || entry.stripeInvoiceId);
+    res.json({ transactions });
+  });
 
   app.post("/api/favorites/:itemId", authenticate, authorize("customer"), async (req, res, next) => {
     try {
